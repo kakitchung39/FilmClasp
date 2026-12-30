@@ -1,0 +1,14 @@
+{
+  "name": "snapshelf-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev:desktop": "npm --prefix apps/desktop run tauri -- dev",
+    "build:desktop": "npm --prefix apps/desktop run tauri -- build",
+    "build:web": "npm --prefix apps/desktop run build",
+    "typecheck": "npm --prefix apps/desktop run typecheck",
+    "test:web": "npm --prefix apps/desktop test",
+    "test:rust": "cargo test --workspace",
+    "dev:server": "cargo run -p snapshelf-server"
+  }
+}

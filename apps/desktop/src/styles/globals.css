@@ -1,0 +1,281 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  --ss-surface: rgba(249, 246, 240, 0.90);
+  --ss-surface-solid: #f6f3ed;
+  --ss-surface-sidebar: #ede8df;
+  --ss-surface-subtle: rgba(28, 25, 23, 0.055);
+  --ss-surface-hover: rgba(28, 25, 23, 0.095);
+  --ss-surface-elevated: rgba(255, 253, 249, 0.96);
+  --ss-hairline: rgba(28, 25, 23, 0.09);
+  --ss-hairline-strong: rgba(28, 25, 23, 0.16);
+
+  --ss-ink: #1c1917;
+  --ss-ink-secondary: #57534e;
+  --ss-ink-muted: #78716c;
+
+  /* 暗房安全灯琥珀金（与 FilmClasp 主图标取景框统一） */
+  --ss-accent: #c96f18;
+  --ss-accent-hover: #b35e0f;
+  --ss-accent-fg: #ffffff;
+  --ss-accent-soft: rgba(201, 111, 24, 0.13);
+
+  --ss-danger: #c83333;
+  --ss-danger-soft: rgba(200, 51, 51, 0.11);
+  --ss-success: #15803d;
+  --ss-success-soft: rgba(21, 128, 61, 0.12);
+  --ss-warning: #b45309;
+  --ss-warning-soft: rgba(180, 83, 9, 0.13);
+
+  /* 暗房相纸与拉丝金属夹专属拟物色板 */
+  --ss-paper: #fcf9f2;
+  --ss-paper-edge: rgba(28, 25, 23, 0.14);
+  --ss-paper-ink: #57534e;
+  --ss-cord: rgba(41, 37, 36, 0.36);
+  --ss-cord-highlight: rgba(255, 250, 240, 0.62);
+  --ss-clip-metal: #8a847c;
+  --ss-clip-highlight: #e5e0d8;
+  --ss-clip-dark: #44403c;
+  --ss-photo-shadow: 0 12px 26px -6px rgba(20, 16, 12, 0.28), 0 3px 8px -2px rgba(20, 16, 12, 0.14);
+  --ss-photo-shadow-hover: 0 20px 40px -6px rgba(20, 16, 12, 0.38), 0 6px 14px -3px rgba(20, 16, 12, 0.22);
+
+  --ss-shadow-float: 0 18px 42px -8px rgba(20, 16, 12, 0.24), 0 4px 14px -2px rgba(20, 16, 12, 0.12);
+  --ss-rim-highlight: inset 0 1px 0 rgba(255, 253, 248, 0.78);
+  --ss-scroll-thumb: rgba(28, 25, 23, 0.18);
+  --ss-scroll-thumb-hover: rgba(28, 25, 23, 0.34);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ss-surface: rgba(26, 24, 22, 0.88);
+    --ss-surface-solid: #181615;
+    --ss-surface-sidebar: #131110;
+    --ss-surface-subtle: rgba(255, 248, 240, 0.055);
+    --ss-surface-hover: rgba(255, 248, 240, 0.105);
+    --ss-surface-elevated: rgba(38, 35, 33, 0.94);
+    --ss-hairline: rgba(255, 248, 240, 0.09);
+    --ss-hairline-strong: rgba(255, 248, 240, 0.16);
+
+    --ss-ink: #f5f2ec;
+    --ss-ink-secondary: #b5aea4;
+    --ss-ink-muted: #8a837a;
+
+    --ss-accent: #e89b48;
+    --ss-accent-hover: #f2ae62;
+    --ss-accent-fg: #181410;
+    --ss-accent-soft: rgba(232, 155, 72, 0.18);
+
+    --ss-danger: #f87171;
+    --ss-danger-soft: rgba(248, 113, 113, 0.16);
+    --ss-success: #4ade80;
+    --ss-success-soft: rgba(74, 222, 128, 0.14);
+    --ss-warning: #fbbf24;
+    --ss-warning-soft: rgba(251, 191, 36, 0.15);
+
+    /* 暖炭黑暗房相纸与拉丝钛金属夹质感 */
+    --ss-paper: #23201d;
+    --ss-paper-edge: rgba(255, 248, 240, 0.14);
+    --ss-paper-ink: #b5aea4;
+    --ss-cord: rgba(255, 248, 240, 0.24);
+    --ss-cord-highlight: rgba(255, 248, 240, 0.45);
+    --ss-clip-metal: #9e9890;
+    --ss-clip-highlight: #e7e2da;
+    --ss-clip-dark: #4f4a45;
+    --ss-photo-shadow: 0 14px 30px -6px rgba(0, 0, 0, 0.64), 0 4px 10px -2px rgba(0, 0, 0, 0.42);
+    --ss-photo-shadow-hover: 0 24px 48px -6px rgba(0, 0, 0, 0.80), 0 8px 20px -3px rgba(0, 0, 0, 0.54);
+
+    --ss-shadow-float: 0 20px 46px -8px rgba(0, 0, 0, 0.68), 0 4px 14px -2px rgba(0, 0, 0, 0.44);
+    --ss-rim-highlight: inset 0 1px 0 rgba(255, 248, 240, 0.12);
+    --ss-scroll-thumb: rgba(255, 248, 240, 0.16);
+    --ss-scroll-thumb-hover: rgba(255, 248, 240, 0.30);
+  }
+}
+
+:root[data-theme="dark"] {
+  --ss-surface: rgba(26, 24, 22, 0.88);
+  --ss-surface-solid: #181615;
+  --ss-surface-sidebar: #131110;
+  --ss-surface-subtle: rgba(255, 248, 240, 0.055);
+  --ss-surface-hover: rgba(255, 248, 240, 0.105);
+  --ss-surface-elevated: rgba(38, 35, 33, 0.94);
+  --ss-hairline: rgba(255, 248, 240, 0.09);
+  --ss-hairline-strong: rgba(255, 248, 240, 0.16);
+
+  --ss-ink: #f5f2ec;
+  --ss-ink-secondary: #b5aea4;
+  --ss-ink-muted: #8a837a;
+
+  --ss-accent: #e89b48;
+  --ss-accent-hover: #f2ae62;
+  --ss-accent-fg: #181410;
+  --ss-accent-soft: rgba(232, 155, 72, 0.18);
+
+  --ss-danger: #f87171;
+  --ss-danger-soft: rgba(248, 113, 113, 0.16);
+  --ss-success: #4ade80;
+  --ss-success-soft: rgba(74, 222, 128, 0.14);
+  --ss-warning: #fbbf24;
+  --ss-warning-soft: rgba(251, 191, 36, 0.15);
+
+  --ss-paper: #23201d;
+  --ss-paper-edge: rgba(255, 248, 240, 0.14);
+  --ss-paper-ink: #b5aea4;
+  --ss-cord: rgba(255, 248, 240, 0.24);
+  --ss-cord-highlight: rgba(255, 248, 240, 0.45);
+  --ss-clip-metal: #9e9890;
+  --ss-clip-highlight: #e7e2da;
+  --ss-clip-dark: #4f4a45;
+  --ss-photo-shadow: 0 14px 30px -6px rgba(0, 0, 0, 0.64), 0 4px 10px -2px rgba(0, 0, 0, 0.42);
+  --ss-photo-shadow-hover: 0 24px 48px -6px rgba(0, 0, 0, 0.80), 0 8px 20px -3px rgba(0, 0, 0, 0.54);
+
+  --ss-shadow-float: 0 20px 46px -8px rgba(0, 0, 0, 0.68), 0 4px 14px -2px rgba(0, 0, 0, 0.44);
+  --ss-rim-highlight: inset 0 1px 0 rgba(255, 248, 240, 0.12);
+  --ss-scroll-thumb: rgba(255, 248, 240, 0.16);
+  --ss-scroll-thumb-hover: rgba(255, 248, 240, 0.30);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI",
+      "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    caret-color: var(--ss-accent);
+  }
+
+  ::selection {
+    background: var(--ss-accent-soft);
+    color: var(--ss-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ss-accent);
+    outline-offset: 2px;
+  }
+}
+
+.ss-mono {
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 60fps 晾晒绳整体滑出：窗口尺寸固定不动，仅变换 transform 与 opacity */
+.shelf-drawer {
+  will-change: transform, opacity;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease-out;
+}
+
+.shelf-drawer[data-open="false"] {
+  transform: translate3d(180px, 0, 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.shelf-drawer[data-open="true"] {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 收起态右侧边缘极细绳扣微脊 */
+.shelf-spine {
+  will-change: transform, opacity;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease-out;
+}
+
+.shelf-spine[data-visible="false"] {
+  opacity: 0;
+  transform: translate3d(6px, -50%, 0);
+}
+
+.shelf-spine[data-visible="true"] {
+  opacity: 1;
+  transform: translate3d(0, -50%, 0);
+}
+
+@keyframes spinePulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: translate3d(0, -50%, 0) scaleY(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(-1px, -50%, 0) scaleY(1.2);
+  }
+}
+
+.shelf-spine[data-pulse="true"] {
+  animation: spinePulse 900ms cubic-bezier(0.22, 1, 0.36, 1) 2;
+}
+
+/* 菲林照片悬停物理摆正 + 微浮 */
+.film-print {
+  will-change: transform, box-shadow;
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms ease-out;
+}
+
+@keyframes filmDropIn {
+  from {
+    opacity: 0;
+    transform: translate3d(12px, -10px, 0) rotate(3deg) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(var(--film-tilt, 0deg)) scale(1);
+  }
+}
+
+.animate-film-in {
+  animation: filmDropIn 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 鼠标划过向左弹出的清晰放大浮层 */
+@keyframes magnifyPop {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, -50%, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, -50%, 0) scale(1);
+  }
+}
+
+.animate-magnify-pop {
+  animation: magnifyPop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes subbarIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-subbar-in {
+  animation: subbarIn 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.shelf-scroll::-webkit-scrollbar {
+  width: 0px;
+}

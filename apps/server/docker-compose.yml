@@ -1,0 +1,21 @@
+services:
+  filmclasp-server:
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    container_name: filmclasp-server
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      # 模式 B（默认，无域名裸 IP 适用）：内置自签名 HTTPS/WSS，启动日志打印 SHA-256 指纹
+      # 模式 A（已有 HTTPS 反代 / 随机子路径）：改为 plain 并仅绑定 127.0.0.1:18448:8443
+      SNAPSHELF_TLS_MODE: "${SNAPSHELF_TLS_MODE:-self_signed}"
+      # 可选：填入公网 IP 或域名写入自签证书 SAN
+      SNAPSHELF_TLS_SAN: "${SNAPSHELF_TLS_SAN:-}"
+      SNAPSHELF_MAX_IMAGE_MB: "32"
+    volumes:
+      - filmclasp_data:/data
+
+volumes:
+  filmclasp_data:

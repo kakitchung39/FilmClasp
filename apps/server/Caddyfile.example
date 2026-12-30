@@ -1,0 +1,10 @@
+# 模式 A（已有域名或现有 HTTPS 站点）：
+# 将 docker-compose.yml 中 SNAPSHELF_TLS_MODE 设为 plain，端口绑定到 127.0.0.1:8443:8443。
+# 建议挂载在随机长子路径下（将下方 /fc-replace-with-random-hex 替换为你自己生成的随机串），
+# 防止公网扫描器直接命中免账号同步端点。
+
+sync.example.com {
+    handle_path /fc-replace-with-random-hex/* {
+        reverse_proxy 127.0.0.1:8443
+    }
+}
