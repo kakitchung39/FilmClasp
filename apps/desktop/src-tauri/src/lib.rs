@@ -43,9 +43,9 @@ use crate::sync::spawn_sync_worker;
 
 const SHELF_LOGICAL_WIDTH: f32 = 460.0;
 const SHELF_DRAWER_ACTIVE_WIDTH: i32 = 188;
-const EDGE_HOTZONE_UNITS: i32 = 10;
+const EDGE_HOTZONE_UNITS: i32 = 14;
 const EDGE_PROXIMITY_UNITS: i32 = 160;
-const EDGE_DEBOUNCE_MS: u64 = 70;
+const EDGE_DEBOUNCE_MS: u64 = 45;
 const SHELF_OPEN_GRACE_MS: u128 = 650;
 const LEAVE_COLLAPSE_DELAY_MS: u64 = 340;
 const EDGE_POLL_ACTIVE_MS: u64 = 35;

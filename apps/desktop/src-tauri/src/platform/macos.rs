@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::number::CFNumber;
 use core_foundation::runloop::{kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{
@@ -15,6 +16,11 @@ use core_graphics::event::{
     CGEventType, EventField,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::window::{
+    create_description_from_array, create_window_list, kCGNullWindowID, kCGWindowAlpha,
+    kCGWindowBounds, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
+    kCGWindowListOptionOnScreenOnly, kCGWindowOwnerPID,
+};
 use tauri::{AppHandle, LogicalSize, Manager, WebviewWindow};
 use tauri_nspanel::{
     tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, TrackingAreaOptions,
@@ -559,52 +565,94 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((pt.x.round() as i32, pt.y.round() as i32))
 }
 
-/// 显式按目标停靠显示器四边精确检查前台顶层应用是否全屏覆盖（修复 H05，
-/// 并排除 macOS 系统浮层、壁纸与 Finder 桌面背景窗，避免误判全屏导致右侧相架“睡死”唤不出）
+fn cf_dict_get_i64(dict: &CFDictionary<CFString, CFType>, key: CFStringRef) -> Option<i64> {
+    let k = unsafe { CFString::wrap_under_get_rule(key) };
+    dict.find(&k)
+        .and_then(|v| v.downcast::<CFNumber>())
+        .and_then(|n| n.to_i64())
+}
+
+fn cf_dict_get_f64(dict: &CFDictionary<CFString, CFType>, key: CFStringRef) -> Option<f64> {
+    let k = unsafe { CFString::wrap_under_get_rule(key) };
+    dict.find(&k)
+        .and_then(|v| v.downcast::<CFNumber>())
+        .and_then(|n| n.to_f64())
+}
+
+fn cf_bounds_f64(dict: &CFDictionary<CFString, CFType>, key_str: &str) -> Option<f64> {
+    let k = CFString::new(key_str);
+    dict.find(&k)
+        .and_then(|v| v.downcast::<CFNumber>())
+        .and_then(|n| n.to_f64())
+}
+
+/// 显式按目标停靠显示器四边精确检查前台顶层应用是否全屏覆盖（修复 H05）：
+/// 直接读取 Quartz `kCGWindowLayer == 0` 普通应用层窗口，彻底免疫任意系统语言下的
+/// `程序坞/Dock` (layer=20)、菜单栏 (layer=24)、状态指示器与桌面小组件误判全屏导致右侧相架“睡死”。
 pub fn is_target_monitor_fullscreen(mx: i32, my: i32, mw: i32, mh: i32) -> bool {
-    let Ok(windows) = xcap::Window::all() else {
+    let Some(win_ids) = create_window_list(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    ) else {
         return false;
     };
-    let self_pid = std::process::id();
+    let Some(descs) = create_description_from_array(win_ids) else {
+        return false;
+    };
+
+    let self_pid = std::process::id() as i64;
     let target_right = mx + mw;
     let target_bottom = my + mh;
+    let bounds_key = unsafe { CFString::wrap_under_get_rule(kCGWindowBounds) };
 
-    for win in windows {
-        if win.pid().unwrap_or(0) == self_pid || win.is_minimized().unwrap_or(false) {
-            continue;
-        }
-        let app_name = win.app_name().unwrap_or_default();
-        let title = win.title().unwrap_or_default();
-        if matches!(
-            app_name.as_str(),
-            "Dock"
-                | "Window Server"
-                | "WindowServer"
-                | "WindowManager"
-                | "Wallpaper"
-                | "Control Center"
-                | "Notification Center"
-                | "SystemUIServer"
-                | "Spotlight"
-        ) {
-            continue;
-        }
-        // 排除 Finder 无标题桌面背景层，避免切到桌面时误判为全屏应用
-        if (app_name == "Finder" || app_name == "访达") && title.trim().is_empty() {
-            continue;
-        }
-
-        let (Ok(wx), Ok(wy), Ok(ww), Ok(wh)) = (win.x(), win.y(), win.width(), win.height()) else {
+    for i in 0..descs.len() {
+        let Some(dict) = descs.get(i) else {
             continue;
         };
+        // 仅检查标准应用窗口层（layer == 0），自动跳过 Dock/程序坞、Menubar、系统浮层和壁纸
+        let layer = cf_dict_get_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(-1);
+        if layer != 0 {
+            continue;
+        }
+        let pid = cf_dict_get_i64(&dict, unsafe { kCGWindowOwnerPID }).unwrap_or(0);
+        if pid == self_pid {
+            continue;
+        }
+        let alpha = cf_dict_get_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let Some(bounds_val) = dict.find(&bounds_key) else {
+            continue;
+        };
+        let Some(bounds_dict) = bounds_val.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let bounds: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            cf_bounds_f64(&bounds, "X"),
+            cf_bounds_f64(&bounds, "Y"),
+            cf_bounds_f64(&bounds, "Width"),
+            cf_bounds_f64(&bounds, "Height"),
+        ) else {
+            continue;
+        };
+        let (wx, wy, ww, wh) = (
+            x.round() as i32,
+            y.round() as i32,
+            w.round() as i32,
+            h.round() as i32,
+        );
         if ww < 64 || wh < 64 {
             continue;
         }
-        let win_right = wx + (ww as i32);
-        let win_bottom = wy + (wh as i32);
+        let win_right = wx + ww;
+        let win_bottom = wy + wh;
 
-        // 判断此窗口是否与目标屏幕有交集；仅检查目标屏幕上最靠前的普通应用窗口
-        let intersects = wx < target_right && win_right > mx && wy < target_bottom && win_bottom > my;
+        // 仅检查目标屏幕上最靠前的普通应用窗口
+        let intersects =
+            wx < target_right && win_right > mx && wy < target_bottom && win_bottom > my;
         if !intersects {
             continue;
         }
