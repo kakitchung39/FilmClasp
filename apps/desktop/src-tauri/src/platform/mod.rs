@@ -382,19 +382,18 @@ pub fn set_overlay_ime_focus(app: &AppHandle, window: &WebviewWindow, active: bo
     let _ = (app, window, active);
 }
 
-pub fn show_shelf_non_activating(app: &AppHandle, window: &WebviewWindow) {
+/// 在当前主线程上下文内同步非激活展示相架（消除嵌套 run_on_main_thread 顺序错位）
+pub fn show_shelf_non_activating_on_current_main_thread(app: &AppHandle, window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         let _ = window;
-        macos::show_shelf_panel_on_main(app);
+        macos::show_shelf_panel_sync_on_main(app);
     }
 
     #[cfg(target_os = "windows")]
     {
-        let win = window.clone();
-        let _ = app.run_on_main_thread(move || {
-            windows::show_window_no_activate(&win);
-        });
+        let _ = app;
+        windows::show_window_no_activate(window);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -402,6 +401,14 @@ pub fn show_shelf_non_activating(app: &AppHandle, window: &WebviewWindow) {
         let _ = app;
         let _ = window.show();
     }
+}
+
+pub fn show_shelf_non_activating(app: &AppHandle, window: &WebviewWindow) {
+    let app_main = app.clone();
+    let win_main = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_shelf_non_activating_on_current_main_thread(&app_main, &win_main);
+    });
 }
 
 pub fn start_hotkey_listener(

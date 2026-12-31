@@ -154,12 +154,16 @@ pub fn notify_shelf_ready(app: AppHandle, state: State<'_, AppState>) -> bool {
     }
     state.touch_ui_activity();
     state.mark_shelf_opened_now();
+    // 若仍在执行主线程 NSPanel 转换与贴边定位，由 ensure_shelf_window 收尾时统一亮窗，避免抢先在默认坐标闪烁
+    if state.shelf_creating.load(Ordering::Acquire) {
+        return true;
+    }
     if let Some(shelf) = app.get_webview_window("shelf") {
         let app_main = app.clone();
         let win_main = shelf.clone();
         let _ = app.run_on_main_thread(move || {
             let _ = win_main.set_ignore_cursor_events(false);
-            platform::show_shelf_non_activating(&app_main, &win_main);
+            platform::show_shelf_non_activating_on_current_main_thread(&app_main, &win_main);
         });
     }
     true

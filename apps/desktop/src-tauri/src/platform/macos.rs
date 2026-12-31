@@ -17,7 +17,8 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use tauri::{AppHandle, LogicalSize, Manager, WebviewWindow};
 use tauri_nspanel::{
-    tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, WebviewWindowExt,
+    tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, TrackingAreaOptions,
+    WebviewWindowExt,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
@@ -285,6 +286,15 @@ tauri_panel! {
             can_become_key_window: false,
             is_floating_panel: true
         }
+        with: {
+            tracking_area: {
+                options: TrackingAreaOptions::new()
+                    .active_always()
+                    .mouse_entered_and_exited()
+                    .mouse_moved(),
+                auto_resize: true
+            }
+        }
     })
 
     panel!(OverlayPanel {
@@ -298,6 +308,10 @@ tauri_panel! {
 pub fn configure_shelf_window_on_main(_app: &AppHandle, shelf_win: &WebviewWindow) {
     if let Ok(panel) = shelf_win.to_panel::<ShelfPanel>() {
         panel.set_level(PanelLevel::Floating.value());
+        panel.set_hides_on_deactivate(false);
+        panel.set_has_shadow(false);
+        // 关键：非激活悬浮面板默认不接收 mouseMoved，必须显式开启，否则 WKWebView 鼠标划过卡片无摆正与放大动效
+        panel.set_accepts_mouse_moved_events(true);
         let _ = panel.add_style_mask(StyleMask::empty().nonactivating_panel().into());
         panel.set_collection_behavior(
             CollectionBehavior::new()
@@ -311,6 +325,9 @@ pub fn configure_shelf_window_on_main(_app: &AppHandle, shelf_win: &WebviewWindo
 pub fn configure_overlay_window_on_main(_app: &AppHandle, overlay_win: &WebviewWindow) {
     if let Ok(panel) = overlay_win.to_panel::<OverlayPanel>() {
         panel.set_level(PanelLevel::ScreenSaver.value());
+        panel.set_hides_on_deactivate(false);
+        panel.set_has_shadow(false);
+        panel.set_accepts_mouse_moved_events(true);
         let _ = panel.add_style_mask(StyleMask::empty().nonactivating_panel().into());
         panel.set_collection_behavior(
             CollectionBehavior::new()
@@ -343,15 +360,23 @@ pub fn init_panels_and_vibrancy(app: &AppHandle) {
     });
 }
 
+/// 必须在主线程上下文内同步调用，消除嵌套 run_on_main_thread 导致的显示/事件顺序错位
+pub fn show_shelf_panel_sync_on_main(app: &AppHandle) {
+    if let Ok(panel) = app.get_webview_panel("shelf") {
+        panel.set_accepts_mouse_moved_events(true);
+        panel.set_ignores_mouse_events(false);
+        panel.order_front_regardless();
+    } else if let Some(win) = app.get_webview_window("shelf") {
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.show();
+    }
+}
+
 /// 所有 AppKit / NSPanel 调用统一派发至主线程执行（修复 H02 后台线程调 ObjC 崩溃风险）
 pub fn show_shelf_panel_on_main(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Ok(panel) = handle.get_webview_panel("shelf") {
-            panel.show();
-        } else if let Some(win) = handle.get_webview_window("shelf") {
-            let _ = win.show();
-        }
+        show_shelf_panel_sync_on_main(&handle);
     });
 }
 
@@ -359,6 +384,7 @@ pub fn hide_shelf_panel_on_main(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Ok(panel) = handle.get_webview_panel("shelf") {
+            panel.set_ignores_mouse_events(true);
             panel.hide();
         } else if let Some(win) = handle.get_webview_window("shelf") {
             let _ = win.hide();
@@ -533,7 +559,8 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((pt.x.round() as i32, pt.y.round() as i32))
 }
 
-/// 显式按目标停靠显示器四边精确检查前台顶层应用是否全屏覆盖（修复 H05）
+/// 显式按目标停靠显示器四边精确检查前台顶层应用是否全屏覆盖（修复 H05，
+/// 并排除 macOS 系统浮层、壁纸与 Finder 桌面背景窗，避免误判全屏导致右侧相架“睡死”唤不出）
 pub fn is_target_monitor_fullscreen(mx: i32, my: i32, mw: i32, mh: i32) -> bool {
     let Ok(windows) = xcap::Window::all() else {
         return false;
@@ -546,6 +573,27 @@ pub fn is_target_monitor_fullscreen(mx: i32, my: i32, mw: i32, mh: i32) -> bool 
         if win.pid().unwrap_or(0) == self_pid || win.is_minimized().unwrap_or(false) {
             continue;
         }
+        let app_name = win.app_name().unwrap_or_default();
+        let title = win.title().unwrap_or_default();
+        if matches!(
+            app_name.as_str(),
+            "Dock"
+                | "Window Server"
+                | "WindowServer"
+                | "WindowManager"
+                | "Wallpaper"
+                | "Control Center"
+                | "Notification Center"
+                | "SystemUIServer"
+                | "Spotlight"
+        ) {
+            continue;
+        }
+        // 排除 Finder 无标题桌面背景层，避免切到桌面时误判为全屏应用
+        if (app_name == "Finder" || app_name == "访达") && title.trim().is_empty() {
+            continue;
+        }
+
         let (Ok(wx), Ok(wy), Ok(ww), Ok(wh)) = (win.x(), win.y(), win.width(), win.height()) else {
             continue;
         };

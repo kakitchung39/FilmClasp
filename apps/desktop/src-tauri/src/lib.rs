@@ -574,9 +574,17 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
     })
     .await
     .map_err(|e| format!("shelf build task join error: {e}"));
-    state.shelf_creating.store(false, Ordering::Release);
-
-    let win = build_res??;
+    let win = match build_res {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            state.shelf_creating.store(false, Ordering::Release);
+            return Err(e);
+        }
+        Err(e) => {
+            state.shelf_creating.store(false, Ordering::Release);
+            return Err(e);
+        }
+    };
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let app_cfg = app.clone();
@@ -600,10 +608,21 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
                     .set_size(PhysicalSize::new(rect.shelf_width as u32, rect.shelf_height as u32));
             }
         }
-        let _ = win_cfg.set_ignore_cursor_events(true);
+        // 关键：若在建窗期间用户已触发 set_shelf_open(true)，直接按打开态配置并亮窗，
+        // 严禁把已请求打开的窗口反手覆写成 set_ignore_cursor_events(true) 导致“睡死”或永久穿透！
+        let st = app_cfg.state::<AppState>();
+        if st.is_shelf_visible() {
+            st.mark_shelf_opened_now();
+            let _ = win_cfg.set_ignore_cursor_events(false);
+            platform::show_shelf_non_activating_on_current_main_thread(&app_cfg, &win_cfg);
+            let _ = win_cfg.emit(EVENT_SHELF_VISIBILITY_CHANGED, true);
+        } else {
+            let _ = win_cfg.set_ignore_cursor_events(true);
+        }
         let _ = tx.send(());
     });
     let _ = rx.await;
+    state.shelf_creating.store(false, Ordering::Release);
 
     Ok(win)
 }
@@ -724,7 +743,7 @@ pub fn set_shelf_open(app: &AppHandle, open: bool) {
             let win_main = shelf.clone();
             let _ = app.run_on_main_thread(move || {
                 let _ = win_main.set_ignore_cursor_events(false);
-                platform::show_shelf_non_activating(&app_main, &win_main);
+                platform::show_shelf_non_activating_on_current_main_thread(&app_main, &win_main);
                 let _ = win_main.emit(EVENT_SHELF_VISIBILITY_CHANGED, true);
             });
         } else {

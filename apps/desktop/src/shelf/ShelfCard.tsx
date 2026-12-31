@@ -178,6 +178,12 @@ export const ShelfCard: React.FC<ShelfCardProps> = ({
     onHoverChange(item, centerY);
   };
 
+  const handleMouseMove = () => {
+    if (!isHovered) {
+      handleMouseEnter();
+    }
+  };
+
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     // 忽略删除按钮点击
@@ -226,6 +232,7 @@ export const ShelfCard: React.FC<ShelfCardProps> = ({
     <div
       ref={cardRef}
       onMouseEnter={handleMouseEnter}
+      onMouseMove={handleMouseMove}
       className="relative flex flex-col items-center py-0.5"
     >
       <MetalClip active={isHovered || dragging} />
@@ -266,9 +273,13 @@ export const ShelfCard: React.FC<ShelfCardProps> = ({
             className="pointer-events-none h-full w-full select-none object-cover object-center"
           />
 
-          {/* 悬停轻示可拖动手柄 */}
+          {/* 悬停轻示可拖动手柄（同步受 isHovered 驱动，确保 macOS 非激活面板与 Windows 体验一致） */}
           {canDragOut && !copied && !dragging && (
-            <div className="pointer-events-none absolute left-1 top-1 flex h-4 w-4 items-center justify-center rounded bg-black/55 text-white/85 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+            <div
+              className={`pointer-events-none absolute left-1 top-1 flex h-4 w-4 items-center justify-center rounded bg-black/55 text-white/85 transition-opacity duration-150 ${
+                isHovered ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+              }`}
+            >
               <GripVertical className="h-2.5 w-2.5" />
             </div>
           )}
@@ -308,7 +319,9 @@ export const ShelfCard: React.FC<ShelfCardProps> = ({
               e.stopPropagation();
               onRequestDelete(item);
             }}
-            className="absolute right-1 top-1 flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full bg-black/65 text-white/90 opacity-0 transition-all duration-150 hover:bg-red-600 group-hover:opacity-100 group-focus-within:opacity-100"
+            className={`absolute right-1 top-1 flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full bg-black/65 text-white/90 transition-all duration-150 hover:bg-red-600 group-focus-within:opacity-100 ${
+              isHovered ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+            }`}
           >
             <X className="h-2.5 w-2.5 stroke-[2.5]" />
           </button>
