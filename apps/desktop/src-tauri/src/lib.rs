@@ -46,12 +46,22 @@ const SHELF_DRAWER_ACTIVE_WIDTH: i32 = 188;
 const EDGE_HOTZONE_UNITS: i32 = 10;
 const EDGE_PROXIMITY_UNITS: i32 = 160;
 const EDGE_DEBOUNCE_MS: u64 = 70;
-const SHELF_OPEN_GRACE_MS: u128 = 900;
-const LEAVE_COLLAPSE_DELAY_MS: u64 = 480;
+const SHELF_OPEN_GRACE_MS: u128 = 650;
+const LEAVE_COLLAPSE_DELAY_MS: u64 = 340;
 const EDGE_POLL_ACTIVE_MS: u64 = 35;
+#[cfg(target_os = "macos")]
+const EDGE_POLL_MAC_OPEN_MS: u64 = 16;
 const EDGE_POLL_IDLE_MS: u64 = 220;
 const MONITOR_REFRESH_INTERVAL_SECS: u64 = 30;
 const SHELF_HIDE_ANIM_MS: u64 = 380;
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, serde::Serialize)]
+struct ShelfPointerPayload {
+    x: i32,
+    y: i32,
+    inside: bool,
+}
 
 static TRAY_SYNC_ITEM: OnceLock<Mutex<Option<MenuItem<tauri::Wry>>>> = OnceLock::new();
 
@@ -815,6 +825,8 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
         let mut leave_at: Option<Instant> = None;
         let mut last_monitor_refresh = Instant::now();
         let mut prev_cx: Option<i32> = None;
+        #[cfg(target_os = "macos")]
+        let mut last_sent_pointer: Option<(i32, i32, bool)> = None;
 
         loop {
             let mut next_sleep_ms = EDGE_POLL_IDLE_MS;
@@ -842,7 +854,6 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             let visible = state.is_shelf_visible();
             let drag_locked = state.is_shelf_drag_locked();
-            let hovered = state.is_shelf_hovered();
             let magnify_active = state.is_shelf_magnify_active();
 
             if drag_locked {
@@ -920,7 +931,53 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
                     && cy >= shelf_top - 24
                     && cy <= shelf_bottom + 24;
 
-                if visible || near_edge {
+                // macOS 非激活 NSPanel 中 WKWebView 不会主动向未点击的 DOM 派发 mouseMoved，
+                // 展开态由原生全局光标坐标以 60fps 驱动卡片物理摆正与放大预览，绝不抢占当前活跃应用焦点。
+                #[cfg(target_os = "macos")]
+                if visible {
+                    let lx = cx - rect.shelf_x;
+                    let ly = cy - rect.shelf_y;
+                    let inside_win = lx >= 0
+                        && lx <= rect.shelf_width
+                        && ly >= 0
+                        && ly <= rect.shelf_height
+                        && in_shelf_area;
+                    let next_pt = if inside_win {
+                        (lx, ly, true)
+                    } else {
+                        (-1, -1, false)
+                    };
+                    if last_sent_pointer != Some(next_pt) {
+                        last_sent_pointer = Some(next_pt);
+                        if let Some(shelf) = app.get_webview_window("shelf") {
+                            let _ = shelf.emit(
+                                "snapshelf://shelf-pointer",
+                                ShelfPointerPayload {
+                                    x: next_pt.0,
+                                    y: next_pt.1,
+                                    inside: next_pt.2,
+                                },
+                            );
+                        }
+                        if !next_pt.2 {
+                            state.shelf_hovered.store(false, Ordering::Relaxed);
+                            state.shelf_magnify_active.store(false, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    last_sent_pointer = None;
+                }
+
+                if visible {
+                    #[cfg(target_os = "macos")]
+                    {
+                        next_sleep_ms = EDGE_POLL_MAC_OPEN_MS;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        next_sleep_ms = EDGE_POLL_ACTIVE_MS;
+                    }
+                } else if near_edge {
                     next_sleep_ms = EDGE_POLL_ACTIVE_MS;
                 }
 
@@ -946,13 +1003,9 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
                     edge_enter_at = None;
                     let creating = state.shelf_creating.load(Ordering::Acquire);
                     let within_open_grace = state.shelf_open_elapsed_ms() < SHELF_OPEN_GRACE_MS;
-                    if creating
-                        || within_open_grace
-                        || hovered
-                        || magnify_active
-                        || in_shelf_area
-                        || in_hotzone
-                    {
+                    // 以原生光标区域 in_shelf_area / in_hotzone 为唯一停驻真相（in_shelf_area 已在放大台开启时扩展至全窗），
+                    // 彻底根除 macOS 非激活 WKWebView 漏发 onMouseLeave 导致 hovered/magnify 粘连拖慢收起的问题
+                    if creating || within_open_grace || in_shelf_area || in_hotzone {
                         leave_at = None;
                     } else {
                         let left_since = leave_at.get_or_insert_with(Instant::now);

@@ -10,6 +10,7 @@ import {
   notifyShelfReady,
   onShelfItemsUpdated,
   onShelfPeek,
+  onShelfPointer,
   onShelfVisibilityChanged,
   onSyncStatusChanged,
   openSettingsWindow,
@@ -51,6 +52,7 @@ export const ShelfApp: React.FC = () => {
 
   const pendingUndoRef = useRef<PendingUndo | null>(null);
   pendingUndoRef.current = pendingUndo;
+  const visibleItemsRef = useRef<ShelfItem[]>([]);
   const clearMagnifyTimerRef = useRef<number | null>(null);
 
   const cancelScheduledClearMagnify = useCallback(() => {
@@ -102,6 +104,37 @@ export const ShelfApp: React.FC = () => {
           setSpinePulse(true);
           window.setTimeout(() => setSpinePulse(false), 1800);
         }
+      }),
+      onShelfPointer((pt) => {
+        if (disposed) return;
+        if (!pt.inside) {
+          cancelScheduledClearMagnify();
+          setMagnify((curr) => (curr ? null : curr));
+          return;
+        }
+        const el = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
+        if (!el) return;
+        const cardEl = el.closest("[data-shelf-card-id]") as HTMLElement | null;
+        if (cardEl) {
+          const cardId = cardEl.getAttribute("data-shelf-card-id");
+          const matched = visibleItemsRef.current.find((it) => it.id === cardId);
+          if (matched) {
+            cancelScheduledClearMagnify();
+            const rect = cardEl.getBoundingClientRect();
+            const centerY = rect.top + rect.height / 2;
+            setMagnify((curr) =>
+              curr && curr.item.id === matched.id && Math.abs(curr.anchorY - centerY) < 2
+                ? curr
+                : { item: matched, anchorY: centerY },
+            );
+          }
+          return;
+        }
+        if (el.closest("[data-shelf-magnify='true']")) {
+          cancelScheduledClearMagnify();
+          return;
+        }
+        scheduleClearMagnify();
       }),
       onSyncStatusChanged((st) => {
         if (!disposed) setSyncStatus(st);
@@ -217,6 +250,7 @@ export const ShelfApp: React.FC = () => {
     if (!pendingUndo) return items;
     return items.filter((it) => it.id !== pendingUndo.item.id);
   }, [items, pendingUndo]);
+  visibleItemsRef.current = visibleItems;
 
   const clampedMagnifyY = useMemo(() => {
     if (!magnify) return 220;
@@ -259,6 +293,7 @@ export const ShelfApp: React.FC = () => {
       {open && magnify && (
         <div
           key={magnify.item.id}
+          data-shelf-magnify="true"
           onMouseEnter={() => {
             cancelScheduledClearMagnify();
             void setShelfHovered(true);

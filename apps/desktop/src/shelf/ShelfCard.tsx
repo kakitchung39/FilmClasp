@@ -231,6 +231,7 @@ export const ShelfCard: React.FC<ShelfCardProps> = ({
   return (
     <div
       ref={cardRef}
+      data-shelf-card-id={item.id}
       onMouseEnter={handleMouseEnter}
       onMouseMove={handleMouseMove}
       className="relative flex flex-col items-center py-0.5"

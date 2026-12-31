@@ -24,6 +24,7 @@ export const EVENTS = {
   SHELF_ITEMS_UPDATED: "snapshelf://shelf-items-updated",
   SHELF_VISIBILITY_CHANGED: "snapshelf://shelf-visibility",
   SHELF_PEEK: "snapshelf://shelf-peek",
+  SHELF_POINTER: "snapshelf://shelf-pointer",
   SYNC_STATUS_CHANGED: "snapshelf://sync-status",
   HOTKEY_CONFLICT: "snapshelf://hotkey-conflict",
   PERMISSION_REQUIRED: "snapshelf://permission-required",
@@ -252,6 +253,15 @@ export function onShelfVisibilityChanged(cb: (visible: boolean) => void): Promis
 export function onShelfPeek(cb: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return Promise.resolve(() => {});
   return listen(EVENTS.SHELF_PEEK, () => cb());
+}
+
+export function onShelfPointer(
+  cb: (pt: { x: number; y: number; inside: boolean }) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<{ x: number; y: number; inside: boolean }>(EVENTS.SHELF_POINTER, (e) =>
+    cb(e.payload),
+  );
 }
 
 export function onSyncStatusChanged(cb: (status: SyncStatus) => void): Promise<UnlistenFn> {
