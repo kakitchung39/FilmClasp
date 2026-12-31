@@ -4,7 +4,8 @@ import {
   cancelCapture,
   commitCapture,
   fetchCapturePixels,
-  getPendingCapture,
+  getPendingCaptureMeta,
+  notifyOverlayFrameReady,
   onCaptureReady,
   setOverlayImeFocus,
 } from "../shared/tauri-bridge";
@@ -284,6 +285,8 @@ export const OverlayApp: React.FC = () => {
         const buffer = await fetchCapturePixels(meta.session_id);
         if (disposed || sessionSeqRef.current !== mySeq) return;
         loadFrameBuffer(meta, buffer);
+        // 首帧 Canvas 绘制完成后立刻通知后端亮窗，确保双端冷态唤醒 0 白屏空帧闪烁
+        void notifyOverlayFrameReady(meta.session_id);
       } catch (err) {
         if (sessionSeqRef.current === mySeq) {
           loadedSessionIdRef.current = null;
@@ -302,7 +305,7 @@ export const OverlayApp: React.FC = () => {
       } else {
         unlisten = fn;
         // 按需冷重建窗口挂载完成后主动拉取一次已定格的会话，彻底消除冷启动事件竞态
-        void getPendingCapture().then((pending) => {
+        void getPendingCaptureMeta().then((pending) => {
           if (pending && !disposed) {
             void handleSessionMeta(pending);
           }
@@ -383,6 +386,9 @@ export const OverlayApp: React.FC = () => {
       selection,
     );
     const pixels = ctx.getImageData(0, 0, selection.width, selection.height);
+    // 立即归零离屏导出画布，促使浏览器立刻释放 GPU backing store 降低截屏峰值内存
+    exportCanvas.width = 0;
+    exportCanvas.height = 0;
     const sid = session.session_id;
     const w = selection.width;
     const h = selection.height;

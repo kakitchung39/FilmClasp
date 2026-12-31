@@ -59,11 +59,17 @@ pub struct AppState {
     pub shelf_opened_at: Mutex<Option<Instant>>,
     /// 设置窗口创建并发防重锁（配合异步窗口创建防止 Windows 死锁和重复弹窗）
     pub settings_opening: AtomicBool,
-    /// Overlay / Shelf 按需创建串行锁与闲置销毁代数（闲置自动回归 0 WebView 纯 Rust 极低占用）
+    /// 双端按需重建 Overlay / Shelf 的串行锁与并发标记
     pub overlay_build_lock: tokio::sync::Mutex<()>,
     pub shelf_build_lock: tokio::sync::Mutex<()>,
-    pub overlay_idle_gen: AtomicU64,
-    pub shelf_idle_gen: AtomicU64,
+    pub overlay_creating: AtomicBool,
+    pub shelf_creating: AtomicBool,
+    /// 最近一次 UI 活跃时刻（用于双端空闲休眠彻底回收闲置 WebView）
+    pub last_ui_activity: Mutex<Instant>,
+    /// 右侧边缘预判预热时刻（若路过未真展开则 15s 快速回收，避免误擦边缘白占内存）
+    pub shelf_prewarmed_at: Mutex<Option<Instant>>,
+    /// Shelf 收起动画隐藏防重代数
+    pub shelf_hide_gen: AtomicU64,
 }
 
 impl AppState {
@@ -130,5 +136,35 @@ impl AppState {
             .ok()
             .and_then(|g| g.map(|t| t.elapsed().as_millis()))
             .unwrap_or(u128::MAX)
+    }
+
+    pub fn touch_ui_activity(&self) {
+        if let Ok(mut g) = self.last_ui_activity.lock() {
+            *g = Instant::now();
+        }
+        if let Ok(mut p) = self.shelf_prewarmed_at.lock() {
+            *p = None;
+        }
+    }
+
+    pub fn mark_shelf_prewarmed(&self) {
+        if let Ok(mut p) = self.shelf_prewarmed_at.lock() {
+            *p = Some(Instant::now());
+        }
+    }
+
+    pub fn shelf_prewarm_elapsed_secs(&self) -> Option<u64> {
+        self.shelf_prewarmed_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed().as_secs()))
+    }
+
+    pub fn ui_idle_secs(&self) -> u64 {
+        self.last_ui_activity
+            .lock()
+            .ok()
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(u64::MAX)
     }
 }

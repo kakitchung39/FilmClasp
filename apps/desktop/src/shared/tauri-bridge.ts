@@ -43,9 +43,14 @@ export async function triggerCapture(): Promise<void> {
   await invoke("trigger_capture");
 }
 
-export async function getPendingCapture(): Promise<CaptureSessionMeta | null> {
+export async function getPendingCaptureMeta(): Promise<CaptureSessionMeta | null> {
   if (!isTauriRuntime()) return null;
-  return await invoke<CaptureSessionMeta | null>("get_pending_capture");
+  return await invoke<CaptureSessionMeta | null>("get_pending_capture_meta");
+}
+
+export async function notifyOverlayFrameReady(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("overlay_frame_ready", { sessionId });
 }
 
 export async function fetchCapturePixels(sessionId: string): Promise<ArrayBuffer> {
@@ -80,9 +85,9 @@ export async function setOverlayImeFocus(active: boolean): Promise<void> {
   await invoke("set_overlay_ime_focus", { active });
 }
 
-export async function getShelfOpenState(): Promise<boolean> {
-  if (!isTauriRuntime()) return true;
-  return await invoke<boolean>("get_shelf_open_state");
+export async function notifyShelfReady(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>("notify_shelf_ready");
 }
 
 export async function listShelfItems(): Promise<ShelfItem[]> {

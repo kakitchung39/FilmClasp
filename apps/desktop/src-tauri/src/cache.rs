@@ -80,6 +80,7 @@ impl LocalShelfCache {
             deleted_ids: valid_deleted,
         };
         cache.sort_and_trim();
+        cache.cleanup_orphan_files();
         let _ = cache.persist();
         Ok(cache)
     }
@@ -100,6 +101,13 @@ impl LocalShelfCache {
             return Err(format!("invalid item id: {id}"));
         }
         Ok(self.root_dir.join("thumbs").join(format!("{id}.webp")))
+    }
+
+    pub fn drag_icon_path(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_valid_item_id(id) {
+            return Err(format!("invalid item id: {id}"));
+        }
+        Ok(self.root_dir.join("thumbs").join(format!("{id}.drag.png")))
     }
 
     pub fn set_limit(&mut self, limit: usize) -> Vec<String> {
@@ -354,6 +362,68 @@ impl LocalShelfCache {
         if let Ok(p) = self.thumb_path(id) {
             let _ = fs::remove_file(p);
         }
+        if let Ok(p) = self.drag_icon_path(id) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// 启动时清理历史遗留或异常中断产生的孤儿缓存文件（images/、thumbs/ 与根目录下多余 *.tmp）
+    fn cleanup_orphan_files(&self) {
+        let active_ids: HashSet<&str> = self.items.iter().map(|it| it.id.as_str()).collect();
+
+        // 1. 清理 thumbs/ 下不在活跃列表中的 *.webp、*.drag.png 与 *.tmp
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("thumbs")) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                let is_orphan = if name.ends_with(".tmp") {
+                    true
+                } else if let Some(id) = name.strip_suffix(".drag.png") {
+                    !active_ids.contains(id)
+                } else if let Some(id) = name.strip_suffix(".webp") {
+                    !active_ids.contains(id)
+                } else {
+                    false
+                };
+                if is_orphan {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // 2. 清理 images/ 下不在活跃列表中的 *.png 与 *.tmp
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("images")) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                let is_orphan = if name.ends_with(".tmp") {
+                    true
+                } else if let Some(id) = name.strip_suffix(".png") {
+                    !active_ids.contains(id)
+                } else {
+                    false
+                };
+                if is_orphan {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // 3. 清理根目录意外中断残留的 index.*.tmp
+        if let Ok(entries) = fs::read_dir(&self.root_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str() {
+                    if name.starts_with("index.") && name.ends_with(".tmp") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
     }
 
     fn persist(&self) -> std::io::Result<()> {
@@ -402,8 +472,10 @@ mod tests {
             let id = new_item_id();
             let thumb = cache.thumb_path(&id).unwrap();
             let img = cache.image_path(&id).unwrap();
+            let drag = cache.drag_icon_path(&id).unwrap();
             LocalShelfCache::write_bytes_atomic(&thumb, b"webp").unwrap();
             LocalShelfCache::write_bytes_atomic(&img, b"png").unwrap();
+            LocalShelfCache::write_bytes_atomic(&drag, b"dragpng").unwrap();
 
             cache
                 .insert_local_item(CaptureItem {
@@ -423,15 +495,37 @@ mod tests {
         assert_eq!(cache.list_views().len(), 5);
         assert_eq!(cache.list_views()[0].id, ids[6]);
         assert!(!cache.image_path(&ids[0]).unwrap().exists());
+        assert!(!cache.thumb_path(&ids[0]).unwrap().exists());
+        assert!(!cache.drag_icon_path(&ids[0]).unwrap().exists());
         assert!(cache.image_path(&ids[6]).unwrap().exists());
+        assert!(cache.drag_icon_path(&ids[6]).unwrap().exists());
 
-        // 验证离线删除对账差集不会误删 PendingThumb，但会清理远端已删的 Synced 条目
+        // 验证离线删除对账差集不会误删 PendingThumb，但会清理远端已删的 Synced 条目及其拖拽预览图
         cache.set_sync_state(&ids[5], SyncState::Synced, Some(RemoteImageStatus::Ready));
         let remote_keep: HashSet<String> = [ids[6].clone()].into_iter().collect();
         let pruned = cache.prune_missing_remote(&remote_keep);
         assert_eq!(pruned, vec![ids[5].clone()]);
+        assert!(!cache.drag_icon_path(&ids[5]).unwrap().exists());
         assert!(cache.contains(&ids[6]));
         assert!(cache.contains(&ids[4])); // PendingThumb 保留
+
+        // 验证重启加载时自动清理历史孤儿 *.drag.png / *.png / *.webp / *.tmp，同时保留活跃条目文件
+        let orphan_id = new_item_id();
+        let orphan_drag = tmp.join("thumbs").join(format!("{orphan_id}.drag.png"));
+        let orphan_webp = tmp.join("thumbs").join(format!("{orphan_id}.webp"));
+        let orphan_png = tmp.join("images").join(format!("{orphan_id}.png"));
+        let orphan_tmp = tmp.join("index.stale.tmp");
+        LocalShelfCache::write_bytes_atomic(&orphan_drag, b"orphan").unwrap();
+        LocalShelfCache::write_bytes_atomic(&orphan_webp, b"orphan").unwrap();
+        LocalShelfCache::write_bytes_atomic(&orphan_png, b"orphan").unwrap();
+        fs::write(&orphan_tmp, b"tmp").unwrap();
+        let _reopened = LocalShelfCache::open(tmp.clone(), 5).unwrap();
+        assert!(!orphan_drag.exists());
+        assert!(!orphan_webp.exists());
+        assert!(!orphan_png.exists());
+        assert!(!orphan_tmp.exists());
+        assert!(cache.drag_icon_path(&ids[6]).unwrap().exists());
+        assert!(cache.image_path(&ids[6]).unwrap().exists());
 
         let _ = fs::remove_dir_all(tmp);
     }

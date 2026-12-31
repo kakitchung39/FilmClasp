@@ -51,15 +51,24 @@ pub async fn run_capture_flow(app: &AppHandle) -> Result<(), String> {
         }
     }
 
-    // 取消任何待执行的 Overlay 闲置销毁定时器
-    app.state::<AppState>()
-        .overlay_idle_gen
-        .fetch_add(1, Ordering::AcqRel);
+    app.state::<AppState>().touch_ui_activity();
 
     let (cx, cy) = platform::cursor_position().unwrap_or((0, 0));
-    let pending = tokio::task::spawn_blocking(move || capture_focused_monitor(cx, cy))
-        .await
-        .map_err(|e| format!("capture task join error: {e}"))??;
+
+    // 双端冷态并行提速：若 Overlay 尚未创建，与 0ms 定格抓屏完全并行拉起透明隐藏窗，砍掉 ~100-150ms 串行等待
+    let (pending, overlay) = if let Some(existing) = app.get_webview_window("overlay") {
+        let pending = tokio::task::spawn_blocking(move || capture_focused_monitor(cx, cy))
+            .await
+            .map_err(|e| format!("capture task join error: {e}"))??;
+        (pending, existing)
+    } else {
+        let cap_fut = tokio::task::spawn_blocking(move || capture_focused_monitor(cx, cy));
+        let win_fut = crate::ensure_overlay_window(app, 64, 64);
+        let (cap_join, win_res) = tokio::join!(cap_fut, win_fut);
+        let pending = cap_join.map_err(|e| format!("capture task join error: {e}"))??;
+        let win = win_res?;
+        (pending, win)
+    };
 
     let meta = pending.meta.clone();
     let mon_x = pending.monitor_x;
@@ -71,13 +80,11 @@ pub async fn run_capture_flow(app: &AppHandle) -> Result<(), String> {
 
     {
         let state = app.state::<AppState>();
+        state.touch_ui_activity();
         let mut guard = state.pending_capture.lock().unwrap();
         *guard = Some(pending);
     }
 
-    let overlay = crate::ensure_overlay_window(app, mon_w, mon_h).await?;
-
-    let app_for_main = app.clone();
     let win_for_main = overlay.clone();
     let meta_for_emit = meta.clone();
 
@@ -96,8 +103,7 @@ pub async fn run_capture_flow(app: &AppHandle) -> Result<(), String> {
             let _ = win_for_main.set_position(PhysicalPosition::new(mon_x, mon_y));
             let _ = win_for_main.set_size(PhysicalSize::new(pix_w, pix_h));
         }
-        // 在当前主线程闭包内同步完成 show + topmost + focus，再派发 capture-ready（彻底消除嵌套 run_on_main_thread 竞态）
-        platform::show_overlay_on_current_main_thread(&app_for_main, &win_for_main);
+        // 推送 capture-ready；前端完成首帧 Canvas 绘制后立即回调 overlay_frame_ready 亮窗，确保 0 白屏闪烁
         let _ = win_for_main.emit(EVENT_CAPTURE_READY, meta_for_emit);
     });
     Ok(())
@@ -110,7 +116,7 @@ pub async fn trigger_capture(app: AppHandle) -> Result<(), String> {
 
 /// 供冷重建出来的 Overlay 前端挂载完毕后主动拉取当前已定格的截屏会话，100% 消除冷启动事件竞态
 #[tauri::command]
-pub fn get_pending_capture(state: State<'_, AppState>) -> Option<CaptureSessionMeta> {
+pub fn get_pending_capture_meta(state: State<'_, AppState>) -> Option<CaptureSessionMeta> {
     state
         .pending_capture
         .lock()
@@ -118,10 +124,45 @@ pub fn get_pending_capture(state: State<'_, AppState>) -> Option<CaptureSessionM
         .and_then(|g| g.as_ref().map(|p| p.meta.clone()))
 }
 
-/// 供冷重建出来的 Shelf 前端查询当前应处展开状态，保证首次滑出依然完整播放 CSS 弹性动效
+/// 前端完成首帧 Canvas 绘制后通知后端亮出 Overlay（保证双端唤醒 0 白屏闪烁、动效与取景器完整呈现）
 #[tauri::command]
-pub fn get_shelf_open_state(state: State<'_, AppState>) -> bool {
-    state.is_shelf_visible()
+pub fn overlay_frame_ready(app: AppHandle, state: State<'_, AppState>, session_id: String) {
+    let is_active = {
+        let guard = state.pending_capture.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|p| p.meta.session_id == session_id)
+    };
+    if !is_active {
+        return;
+    }
+    state.touch_ui_activity();
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let app_main = app.clone();
+        let win_main = overlay.clone();
+        let _ = app.run_on_main_thread(move || {
+            platform::show_overlay_on_current_main_thread(&app_main, &win_main);
+        });
+    }
+}
+
+/// 冷态刚挂载的 Shelf 前端拉完条目后通知后端，直接返回是否立即展开（砍掉多余 Rust->JS 往返）
+#[tauri::command]
+pub fn notify_shelf_ready(app: AppHandle, state: State<'_, AppState>) -> bool {
+    if !state.is_shelf_visible() {
+        return false;
+    }
+    state.touch_ui_activity();
+    state.mark_shelf_opened_now();
+    if let Some(shelf) = app.get_webview_window("shelf") {
+        let app_main = app.clone();
+        let win_main = shelf.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = win_main.set_ignore_cursor_events(false);
+            platform::show_shelf_non_activating(&app_main, &win_main);
+        });
+    }
+    true
 }
 
 /// 以原始二进制 Response 零拷贝直传当前定格帧 RGBA 像素（take 移交所有权，消除 31.6 MiB 克隆）
@@ -179,6 +220,7 @@ pub async fn commit_capture(
     };
 
     // H08：先严格校验 session_id，不匹配直接拒绝且不隐藏当前新会话的 Overlay
+    state.touch_ui_activity();
     {
         let mut guard = state.pending_capture.lock().unwrap();
         if guard.as_ref().map(|p| p.meta.session_id.as_str()) != Some(session_id.as_str()) {
@@ -190,7 +232,6 @@ pub async fn commit_capture(
     if let Some(overlay) = app.get_webview_window("overlay") {
         platform::hide_overlay_window(&app, &overlay);
     }
-    crate::schedule_overlay_idle_destroy(&app);
 
     let expected_len = (width as usize)
         .saturating_mul(height as usize)
@@ -319,6 +360,7 @@ pub fn cancel_capture(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
+    state.touch_ui_activity();
     let matched = {
         let mut guard = state.pending_capture.lock().unwrap();
         if guard.as_ref().map(|p| p.meta.session_id.as_str()) == Some(session_id.as_str()) {
@@ -333,7 +375,6 @@ pub fn cancel_capture(
         if let Some(overlay) = app.get_webview_window("overlay") {
             platform::hide_overlay_window(&app, &overlay);
         }
-        crate::schedule_overlay_idle_destroy(&app);
     }
     Ok(())
 }
@@ -411,16 +452,19 @@ pub fn delete_shelf_item(
 
 #[tauri::command]
 pub fn set_shelf_drag_lock(state: State<'_, AppState>, locked: bool) {
+    state.touch_ui_activity();
     state.shelf_drag_locked.store(locked, Ordering::Relaxed);
 }
 
 #[tauri::command]
 pub fn set_shelf_hovered(state: State<'_, AppState>, hovered: bool) {
+    state.touch_ui_activity();
     state.shelf_hovered.store(hovered, Ordering::Relaxed);
 }
 
 #[tauri::command]
 pub fn set_shelf_magnify_active(state: State<'_, AppState>, active: bool) {
+    state.touch_ui_activity();
     state.shelf_magnify_active.store(active, Ordering::Relaxed);
 }
 
@@ -430,14 +474,17 @@ pub async fn prepare_drag_icon(id: String, state: State<'_, AppState>) -> Result
     if !is_valid_item_id(&id) {
         return Err("无效的截图 ID".into());
     }
-    let (thumb_path, image_path) = {
+    let (thumb_path, image_path, drag_icon_path) = {
         let cache = state.cache.lock().unwrap();
         if !cache.contains(&id) {
             return Err("截图已不存在".into());
         }
-        (cache.thumb_path(&id)?, cache.image_path(&id)?)
+        (
+            cache.thumb_path(&id)?,
+            cache.image_path(&id)?,
+            cache.drag_icon_path(&id)?,
+        )
     };
-    let drag_icon_path = thumb_path.with_extension("drag.png");
     if drag_icon_path.exists() {
         return Ok(drag_icon_path.to_string_lossy().to_string());
     }
@@ -480,6 +527,7 @@ pub fn collapse_shelf_now(app: AppHandle, state: State<'_, AppState>) {
 /// 异步创建设置窗口（支持直达 "general" 或 "sync" 标签页，彻底修复 C06 Windows 同步创建 WebView 死锁）
 #[tauri::command]
 pub async fn open_settings_window(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    app.state::<AppState>().touch_ui_activity();
     let target_tab = match tab.as_deref() {
         Some("sync") => "sync",
         _ => "general",
@@ -521,7 +569,7 @@ pub async fn open_settings_window(app: AppHandle, tab: Option<String>) -> Result
                 .center();
         #[cfg(target_os = "windows")]
         {
-            builder = builder.additional_browser_args(platform::WIN_WEBVIEW2_LOW_MEM_ARGS);
+            builder = builder.additional_browser_args(platform::WIN_WEBVIEW_LOW_MEM_ARGS);
         }
         builder
             .build()
@@ -660,6 +708,7 @@ pub async fn connect_sync_server(
     state.switch_cache_namespace()?;
     emit_shelf_updated(&app);
     update_sync_status(&app, false, true, normalized_url, None);
+    crate::refresh_tray_sync_label(true);
 
     let _ = state.sync_tx.send(SyncCommand::Reconnect);
     Ok(state.snapshot_sync_status())
@@ -680,6 +729,7 @@ pub async fn disconnect_sync_server(
     state.switch_cache_namespace()?;
     emit_shelf_updated(&app);
     update_sync_status(&app, false, false, String::new(), None);
+    crate::refresh_tray_sync_label(false);
     let _ = state.sync_tx.send(SyncCommand::Disconnect);
 
     Ok(state.snapshot_sync_status())

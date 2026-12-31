@@ -9,10 +9,10 @@ pub mod sync;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 #[cfg(target_os = "macos")]
@@ -29,11 +29,12 @@ use crate::cache::LocalShelfCache;
 use crate::commands::{
     cancel_capture, check_permissions, collapse_shelf_now, commit_capture, connect_sync_server,
     copy_shelf_item, delete_shelf_item, disconnect_sync_server, force_sync_now,
-    get_capture_pixels, get_pending_capture, get_settings, get_shelf_open_state, get_sync_status,
-    list_monitors, list_shelf_items, open_permission_settings, open_settings_window,
-    prepare_drag_icon, probe_sync_server, relaunch_app, restart_hotkey_listener, run_capture_flow,
-    set_hotkey_capture_paused, set_overlay_ime_focus, set_shelf_drag_lock, set_shelf_hovered,
-    set_shelf_magnify_active, trigger_capture, update_settings, EVENT_SHELF_VISIBILITY_CHANGED,
+    get_capture_pixels, get_pending_capture_meta, get_settings, get_sync_status, list_monitors,
+    list_shelf_items, notify_shelf_ready, open_permission_settings, open_settings_window,
+    overlay_frame_ready, prepare_drag_icon, probe_sync_server, relaunch_app,
+    restart_hotkey_listener, run_capture_flow, set_hotkey_capture_paused, set_overlay_ime_focus,
+    set_shelf_drag_lock, set_shelf_hovered, set_shelf_magnify_active, trigger_capture,
+    update_settings, EVENT_SHELF_VISIBILITY_CHANGED,
 };
 use crate::config::load_config;
 use crate::platform::{HotkeyAction, HotkeyController};
@@ -49,10 +50,26 @@ const SHELF_OPEN_GRACE_MS: u128 = 900;
 const LEAVE_COLLAPSE_DELAY_MS: u64 = 480;
 const EDGE_POLL_ACTIVE_MS: u64 = 35;
 const EDGE_POLL_IDLE_MS: u64 = 220;
-const MONITOR_REFRESH_INTERVAL_SECS: u64 = 10;
-const OVERLAY_IDLE_DESTROY_SECS: u64 = 20;
-const SHELF_HIDE_ANIM_MS: u64 = 340;
-const SHELF_IDLE_DESTROY_SECS: u64 = 45;
+const MONITOR_REFRESH_INTERVAL_SECS: u64 = 30;
+const SHELF_HIDE_ANIM_MS: u64 = 380;
+
+static TRAY_SYNC_ITEM: OnceLock<Mutex<Option<MenuItem<tauri::Wry>>>> = OnceLock::new();
+
+/// 运行期实时刷新托盘菜单「跨设备同步」状态文案（连接/断开服务器后立即生效，无需重启）
+pub fn refresh_tray_sync_label(configured: bool) {
+    let text = if configured {
+        "跨设备同步：已配置服务器 ✓"
+    } else {
+        "跨设备同步：录入自建服务器…"
+    };
+    if let Some(lock) = TRAY_SYNC_ITEM.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(text);
+            }
+        }
+    }
+}
 
 pub fn run() {
     let env_filter = EnvFilter::try_from_default_env()
@@ -61,6 +78,7 @@ pub fn run() {
         .with_env_filter(env_filter)
         .try_init();
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // C06：单实例回调必须经异步任务打开设置窗口，绝不在 Windows 同步回调里直接 build WebView
@@ -123,8 +141,11 @@ pub fn run() {
                 settings_opening: AtomicBool::new(false),
                 overlay_build_lock: tokio::sync::Mutex::new(()),
                 shelf_build_lock: tokio::sync::Mutex::new(()),
-                overlay_idle_gen: AtomicU64::new(0),
-                shelf_idle_gen: AtomicU64::new(0),
+                overlay_creating: AtomicBool::new(false),
+                shelf_creating: AtomicBool::new(false),
+                last_ui_activity: Mutex::new(Instant::now()),
+                shelf_prewarmed_at: Mutex::new(None),
+                shelf_hide_gen: AtomicU64::new(0),
             });
 
             setup_tray(app.handle())?;
@@ -132,29 +153,32 @@ pub fn run() {
             platform::init_platform_windows(app.handle());
             reposition_shelf_window(app.handle());
 
-            // 极致低占模式：冷启动不预热任何 WebView（0 WebKit/WebView2 常驻，纯 Rust 托盘/热键/同步运行），
-            // 仅在首次按快捷键或触碰屏幕右侧边缘时按需创建，并在闲置 20s/45s 后自动彻底卸载。
+            // 极致低占模式：双端冷启动 0 WebView 常驻，按需并行创建 + 边缘 120 单位预判预热 + 空闲自动彻底销毁
 
             // 启动独立轻线程全局热键监听（含远控切回自愈）
             spawn_hotkey_pipeline(app.handle().clone(), hotkeys);
 
-            // 启动低频右侧边缘触碰检测 & 目标屏全屏免打扰状态机
+            // 启动低频右侧边缘触碰检测 & 120 单位预判预热 & 目标屏全屏免打扰状态机
             spawn_edge_trigger_loop(app.handle().clone());
+
+            // 双端统一空闲休眠回收器（连续办公不断档，停手后自动彻底卸载 WebView 并修剪 Windows 冷工作集）
+            spawn_idle_reaper(app.handle().clone());
 
             // 启动后台两阶段同步引擎
             spawn_sync_worker(app.handle().clone(), sync_rx);
 
-            info!("FilmClasp desktop initialized (0-WebView idle mode)");
+            info!("FilmClasp desktop initialized (0-WebView idle mode with edge prewarm)");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             trigger_capture,
-            get_pending_capture,
+            get_pending_capture_meta,
+            overlay_frame_ready,
             get_capture_pixels,
             commit_capture,
             cancel_capture,
             set_overlay_ime_focus,
-            get_shelf_open_state,
+            notify_shelf_ready,
             list_shelf_items,
             copy_shelf_item,
             delete_shelf_item,
@@ -242,6 +266,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let capture_item = MenuItemBuilder::with_id("capture", "立即截图").build(app)?;
     let shelf_item = MenuItemBuilder::with_id("toggle_shelf", "展开 / 收起菲林相架").build(app)?;
     let sync_item = MenuItemBuilder::with_id("sync_settings", sync_label).build(app)?;
+    if let Ok(mut g) = TRAY_SYNC_ITEM.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(sync_item.clone());
+    }
     let sep1 = PredefinedMenuItem::separator(app)?;
     let perm_label = if perms.screen_recording && perms.accessibility_or_input {
         "权限状态：录屏与辅助均已开启 ✓"
@@ -452,10 +479,11 @@ pub async fn ensure_overlay_window(
         return Ok(existing);
     }
 
+    state.overlay_creating.store(true, Ordering::Release);
     let app_build = app.clone();
-    let w = (init_w.max(64)) as f64;
-    let h = (init_h.max(64)) as f64;
-    let win = tokio::task::spawn_blocking(move || {
+    let w = (init_w.max(16)) as f64;
+    let h = (init_h.max(16)) as f64;
+    let build_res = tokio::task::spawn_blocking(move || {
         #[allow(unused_mut)]
         let mut builder =
             WebviewWindowBuilder::new(&app_build, "overlay", WebviewUrl::App("overlay.html".into()))
@@ -470,14 +498,17 @@ pub async fn ensure_overlay_window(
                 .resizable(false);
         #[cfg(target_os = "windows")]
         {
-            builder = builder.additional_browser_args(platform::WIN_WEBVIEW2_LOW_MEM_ARGS);
+            builder = builder.additional_browser_args(platform::WIN_WEBVIEW_LOW_MEM_ARGS);
         }
         builder
             .build()
             .map_err(|e| format!("failed to create overlay window: {e}"))
     })
     .await
-    .map_err(|e| format!("overlay build task join error: {e}"))??;
+    .map_err(|e| format!("overlay build task join error: {e}"));
+    state.overlay_creating.store(false, Ordering::Release);
+
+    let win = build_res??;
 
     // 同步等待主线程完成 macOS NSPanel 转换或 Windows WS_EX_TOOLWINDOW 设置
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -492,28 +523,7 @@ pub async fn ensure_overlay_window(
     Ok(win)
 }
 
-/// Overlay 隐藏 20 秒无新截屏时自动销毁 WebView，释放全部浏览器与 GPU 进程内存
-pub fn schedule_overlay_idle_destroy(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let gen = state.overlay_idle_gen.fetch_add(1, Ordering::AcqRel) + 1;
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(OVERLAY_IDLE_DESTROY_SECS)).await;
-        let st = app_clone.state::<AppState>();
-        if st.overlay_idle_gen.load(Ordering::Acquire) != gen {
-            return;
-        }
-        if st.pending_capture.lock().map(|g| g.is_some()).unwrap_or(true) {
-            return;
-        }
-        if app_clone.get_webview_window("overlay").is_some() {
-            platform::destroy_window(&app_clone, "overlay");
-            info!("Destroyed idle overlay WebView to reclaim memory");
-        }
-    });
-}
-
-/// 按需异步确保 Shelf 窗口就绪并精准贴边（保留 100% 透明与非激活风格）
+/// 按需异步确保 Shelf 窗口就绪并精准贴边（保留 100% 透明与非激活风格；冷态就绪后由前端 notify_shelf_ready 决定是否立即滑出）
 pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window("shelf") {
         return Ok(existing);
@@ -525,6 +535,7 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
         return Ok(existing);
     }
 
+    state.shelf_creating.store(true, Ordering::Release);
     let dock_opt = {
         let cached = *state.dock_rect.read().unwrap();
         cached.or_else(|| {
@@ -540,7 +551,7 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
     };
 
     let app_build = app.clone();
-    let win = tokio::task::spawn_blocking(move || {
+    let build_res = tokio::task::spawn_blocking(move || {
         #[allow(unused_mut)]
         let mut builder =
             WebviewWindowBuilder::new(&app_build, "shelf", WebviewUrl::App("shelf.html".into()))
@@ -555,14 +566,17 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
                 .resizable(false);
         #[cfg(target_os = "windows")]
         {
-            builder = builder.additional_browser_args(platform::WIN_WEBVIEW2_LOW_MEM_ARGS);
+            builder = builder.additional_browser_args(platform::WIN_WEBVIEW_LOW_MEM_ARGS);
         }
         builder
             .build()
             .map_err(|e| format!("failed to create shelf window: {e}"))
     })
     .await
-    .map_err(|e| format!("shelf build task join error: {e}"))??;
+    .map_err(|e| format!("shelf build task join error: {e}"));
+    state.shelf_creating.store(false, Ordering::Release);
+
+    let win = build_res??;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let app_cfg = app.clone();
@@ -586,6 +600,7 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
                     .set_size(PhysicalSize::new(rect.shelf_width as u32, rect.shelf_height as u32));
             }
         }
+        let _ = win_cfg.set_ignore_cursor_events(true);
         let _ = tx.send(());
     });
     let _ = rx.await;
@@ -593,18 +608,118 @@ pub async fn ensure_shelf_window(app: &AppHandle) -> Result<WebviewWindow, Strin
     Ok(win)
 }
 
+fn ensure_shelf_window_async(app: AppHandle) {
+    if app.get_webview_window("shelf").is_some()
+        || app.state::<AppState>().shelf_creating.load(Ordering::Acquire)
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = ensure_shelf_window(&app).await {
+            warn!("Failed to lazily build shelf window: {err}");
+            app.state::<AppState>().set_shelf_visible(false);
+        }
+    });
+}
+
+/// 双端极简后台休眠回收器（办公连续操作不断档 + 空闲彻底回归纯 Rust 极低占用）：
+/// - 边缘 120 单位预热路过但 15 秒内未真展开的 Shelf 立刻静默回收，绝不因误擦边缘白占内存；
+/// - 正常使用后：Overlay 保留 60 秒热态（隐藏瞬间已缩 1×1 释放全屏显存），Shelf 保留 120 秒热态供连续划出/拖图；
+/// - 停手满 120 秒后彻底销毁全部闲置 WebView（macOS 安全归还 NSPanel，Windows 同步修剪内核冷工作集压至 ~0.4–1 MiB）。
+fn spawn_idle_reaper(app: AppHandle) {
+    const PREWARM_UNUSED_DESTROY_SECS: u64 = 15;
+    const OVERLAY_IDLE_DESTROY_SECS: u64 = 60;
+    const SHELF_IDLE_DESTROY_SECS: u64 = 120;
+
+    tauri::async_runtime::spawn(async move {
+        // 冷启动初始化完成 4 秒后先执行一次冷页修剪（仅 Windows 生效）
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        if app.get_webview_window("overlay").is_none()
+            && app.get_webview_window("shelf").is_none()
+            && app.get_webview_window("settings").is_none()
+        {
+            platform::trim_process_working_set();
+        }
+
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut trimmed_for_current_idle = false;
+        loop {
+            tick.tick().await;
+            let state = app.state::<AppState>();
+            let idle_secs = state.ui_idle_secs();
+            let has_capture = state
+                .pending_capture
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+
+            if has_capture || idle_secs < OVERLAY_IDLE_DESTROY_SECS {
+                trimmed_for_current_idle = false;
+            }
+
+            if !has_capture
+                && !state.overlay_creating.load(Ordering::Acquire)
+                && idle_secs >= OVERLAY_IDLE_DESTROY_SECS
+                && app.get_webview_window("overlay").is_some()
+            {
+                platform::destroy_window(&app, "overlay");
+                info!("Idle overlay WebView reclaimed after {idle_secs}s");
+            }
+
+            let shelf_busy = state.is_shelf_visible()
+                || state.is_shelf_hovered()
+                || state.is_shelf_magnify_active()
+                || state.is_shelf_drag_locked()
+                || state.shelf_creating.load(Ordering::Acquire);
+            let settings_open = app.get_webview_window("settings").is_some();
+
+            // 路过边缘触发的预热若 15 秒未真正展开，立刻回收回冷待机
+            let unused_prewarm_expired = state
+                .shelf_prewarm_elapsed_secs()
+                .is_some_and(|s| s >= PREWARM_UNUSED_DESTROY_SECS);
+            let should_reclaim_shelf = !has_capture
+                && !shelf_busy
+                && !settings_open
+                && (idle_secs >= SHELF_IDLE_DESTROY_SECS || unused_prewarm_expired);
+
+            if should_reclaim_shelf {
+                let mut reclaimed_any = false;
+                if app.get_webview_window("shelf").is_some() {
+                    platform::destroy_window(&app, "shelf");
+                    if let Ok(mut p) = state.shelf_prewarmed_at.lock() {
+                        *p = None;
+                    }
+                    reclaimed_any = true;
+                    info!("Idle shelf WebView reclaimed (entering ultra-low RAM cold standby)");
+                }
+                if reclaimed_any {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    platform::trim_process_working_set();
+                    trimmed_for_current_idle = true;
+                } else if !trimmed_for_current_idle
+                    && app.get_webview_window("overlay").is_none()
+                    && app.get_webview_window("shelf").is_none()
+                {
+                    platform::trim_process_working_set();
+                    trimmed_for_current_idle = true;
+                }
+            }
+        }
+    });
+}
+
 pub fn set_shelf_open(app: &AppHandle, open: bool) {
     let state = app.state::<AppState>();
+    state.touch_ui_activity();
     if state.is_shelf_visible() == open {
         return;
     }
     state.set_shelf_visible(open);
-    let gen = state.shelf_idle_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let hide_gen = state.shelf_hide_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
     if open {
         state.mark_shelf_opened_now();
         if let Some(shelf) = app.get_webview_window("shelf") {
-            // 45s 热期内复用已存在窗口：0ms 丝滑秒开
             let app_main = app.clone();
             let win_main = shelf.clone();
             let _ = app.run_on_main_thread(move || {
@@ -613,30 +728,8 @@ pub fn set_shelf_open(app: &AppHandle, open: bool) {
                 let _ = win_main.emit(EVENT_SHELF_VISIBILITY_CHANGED, true);
             });
         } else {
-            // 0 WebView 闲置态：异步按需重建窗口，前端挂载后经双 rAF 完整播完右侧弹性滑出动效
-            let app_spawn = app.clone();
-            tauri::async_runtime::spawn(async move {
-                match ensure_shelf_window(&app_spawn).await {
-                    Ok(shelf) => {
-                        let st = app_spawn.state::<AppState>();
-                        if !st.is_shelf_visible() {
-                            return;
-                        }
-                        st.mark_shelf_opened_now();
-                        let app_main = app_spawn.clone();
-                        let win_main = shelf.clone();
-                        let _ = app_spawn.run_on_main_thread(move || {
-                            let _ = win_main.set_ignore_cursor_events(false);
-                            platform::show_shelf_non_activating(&app_main, &win_main);
-                            let _ = win_main.emit(EVENT_SHELF_VISIBILITY_CHANGED, true);
-                        });
-                    }
-                    Err(err) => {
-                        warn!("Failed to lazily build shelf window: {err}");
-                        app_spawn.state::<AppState>().set_shelf_visible(false);
-                    }
-                }
-            });
+            // 冷态按需重建相架窗口，首帧数据与监听器就绪后由前端 notify_shelf_ready 亮窗并触发完整 60fps 滑出动效
+            ensure_shelf_window_async(app.clone());
         }
     } else {
         state.shelf_hovered.store(false, Ordering::Relaxed);
@@ -649,32 +742,16 @@ pub fn set_shelf_open(app: &AppHandle, open: bool) {
                 let _ = win_main.emit(EVENT_SHELF_VISIBILITY_CHANGED, false);
             });
 
-            // 1) 等待前端完整播完 320ms 平滑滑出收起动画后，再原生隐藏窗口；
-            // 2) 若连续 45 秒未再次展开且未拖拽，彻底销毁 Shelf WebView，双端内存回落至纯 Rust 极低占用。
-            let app_idle = app.clone();
+            // 收起动效（320ms）完整播完后隐藏透明大窗，立刻释放 DWM / WindowServer 合成缓冲
+            let app_hide = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(SHELF_HIDE_ANIM_MS)).await;
-                {
-                    let st = app_idle.state::<AppState>();
-                    if st.shelf_idle_gen.load(Ordering::Acquire) != gen || st.is_shelf_visible() {
-                        return;
-                    }
-                }
-                if let Some(w) = app_idle.get_webview_window("shelf") {
-                    platform::hide_shelf_window(&app_idle, &w);
-                }
-
-                tokio::time::sleep(Duration::from_secs(SHELF_IDLE_DESTROY_SECS)).await;
-                let st = app_idle.state::<AppState>();
-                if st.shelf_idle_gen.load(Ordering::Acquire) != gen
-                    || st.is_shelf_visible()
-                    || st.is_shelf_drag_locked()
-                {
+                let st = app_hide.state::<AppState>();
+                if st.shelf_hide_gen.load(Ordering::Acquire) != hide_gen || st.is_shelf_visible() {
                     return;
                 }
-                if app_idle.get_webview_window("shelf").is_some() {
-                    platform::destroy_window(&app_idle, "shelf");
-                    info!("Destroyed idle shelf WebView to reclaim memory");
+                if let Some(w) = app_hide.get_webview_window("shelf") {
+                    platform::hide_shelf_window(&app_hide, &w);
                 }
             });
         }
@@ -693,14 +770,22 @@ pub fn peek_shelf_temporarily(app: &AppHandle) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(2000)).await;
-        let st = app_clone.state::<AppState>();
-        if st.is_shelf_visible()
-            && !st.is_shelf_hovered()
-            && !st.is_shelf_magnify_active()
-            && !st.is_shelf_drag_locked()
-            && st.shelf_open_elapsed_ms() >= 1900
-        {
-            set_shelf_open(&app_clone, false);
+        loop {
+            let st = app_clone.state::<AppState>();
+            if !st.is_shelf_visible()
+                || st.is_shelf_hovered()
+                || st.is_shelf_magnify_active()
+                || st.is_shelf_drag_locked()
+            {
+                break;
+            }
+            let elapsed = st.shelf_open_elapsed_ms();
+            if elapsed >= 1900 {
+                set_shelf_open(&app_clone, false);
+                break;
+            }
+            let remain = (1950u128.saturating_sub(elapsed)).clamp(50, 2000) as u64;
+            tokio::time::sleep(Duration::from_millis(remain)).await;
         }
     });
 }
@@ -710,11 +795,12 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
         let mut edge_enter_at: Option<Instant> = None;
         let mut leave_at: Option<Instant> = None;
         let mut last_monitor_refresh = Instant::now();
+        let mut prev_cx: Option<i32> = None;
 
         loop {
             let mut next_sleep_ms = EDGE_POLL_IDLE_MS;
 
-            // 每 10 秒刷新一次停靠屏拓扑（降低空闲时系统显示枚举唤醒，热插拔显示器仍可自动贴边）
+            // 每 30 秒刷新一次停靠屏拓扑（降低空闲时系统显示枚举唤醒，热插拔显示器仍可自动贴边）
             if last_monitor_refresh.elapsed() >= Duration::from_secs(MONITOR_REFRESH_INTERVAL_SECS)
             {
                 last_monitor_refresh = Instant::now();
@@ -758,16 +844,18 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
                 };
 
                 #[cfg(target_os = "macos")]
-                let (hotzone_w, proximity_w, drawer_w) = (
+                let (hotzone_w, proximity_w, drawer_w, prewarm_w) = (
                     EDGE_HOTZONE_UNITS,
                     EDGE_PROXIMITY_UNITS,
                     SHELF_DRAWER_ACTIVE_WIDTH,
+                    120,
                 );
                 #[cfg(not(target_os = "macos"))]
-                let (hotzone_w, proximity_w, drawer_w) = (
+                let (hotzone_w, proximity_w, drawer_w, prewarm_w) = (
                     ((EDGE_HOTZONE_UNITS as f32) * rect.scale_factor).round() as i32,
                     ((EDGE_PROXIMITY_UNITS as f32) * rect.scale_factor).round() as i32,
                     ((SHELF_DRAWER_ACTIVE_WIDTH as f32) * rect.scale_factor).round() as i32,
+                    (120.0 * rect.scale_factor).round() as i32,
                 );
 
                 let shelf_top = rect.shelf_y;
@@ -777,6 +865,30 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
                     && cx <= right_bound
                     && cy >= shelf_top
                     && cy <= shelf_bottom;
+
+                // 双端边缘预判预热：冷态下鼠标进入右侧 120 单位预备带且正在向边缘滑行时，
+                // 提前在后台静默预热隐藏的 Shelf WebView，等鼠标真正撞边时实现 0ms 60fps 滑出！
+                let moving_right = prev_cx.is_some_and(|px| cx > px + 2);
+                let in_prewarm_zone = cx >= right_edge - prewarm_w
+                    && cx <= right_bound
+                    && cy >= shelf_top - 40
+                    && cy <= shelf_bottom + 40;
+                if !visible
+                    && moving_right
+                    && in_prewarm_zone
+                    && app.get_webview_window("shelf").is_none()
+                    && !state.shelf_creating.load(Ordering::Acquire)
+                    && !platform::is_target_monitor_fullscreen(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                    )
+                {
+                    state.mark_shelf_prewarmed();
+                    ensure_shelf_window_async(app.clone());
+                }
+                prev_cx = Some(cx);
 
                 // 展开态原生整架坐标感应区：覆盖整个相架宽带（188pt，含空白缝隙与边缘）；放大预览开启时覆盖整窗 460pt
                 let active_left = if magnify_active {
@@ -813,8 +925,14 @@ fn spawn_edge_trigger_loop(app: AppHandle) {
                     }
                 } else {
                     edge_enter_at = None;
+                    let creating = state.shelf_creating.load(Ordering::Acquire);
                     let within_open_grace = state.shelf_open_elapsed_ms() < SHELF_OPEN_GRACE_MS;
-                    if within_open_grace || hovered || magnify_active || in_shelf_area || in_hotzone
+                    if creating
+                        || within_open_grace
+                        || hovered
+                        || magnify_active
+                        || in_shelf_area
+                        || in_hotzone
                     {
                         leave_at = None;
                     } else {

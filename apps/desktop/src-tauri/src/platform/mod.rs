@@ -212,11 +212,23 @@ impl HotkeyController {
     }
 }
 
-/// Windows WebView2 统一低内存启动参数（所有动态窗口共享同一数据目录时必须传完全一致的参数）：
-/// - 保留 wry 默认禁用的三项冗余组件；
-/// - 关闭磁盘着色器缓存并将同源窗口合并到单 Renderer 进程，避免多窗口各自起独立 Chromium 渲染进程。
-pub const WIN_WEBVIEW2_LOW_MEM_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu-shader-disk-cache --renderer-process-limit=1";
+/// 所有 Windows WebView2 窗口共用的精简低内存启动参数（必须保持所有窗口完全一致，避免共享 UserDataFolder 建窗报错）：
+/// 保留完整 GPU 硬件加速以保证 60fps 暗房动效，同时关闭与本地工具无关的翻译/BFCache/后台更新/投屏子系统，
+/// 并收紧 V8 老生代堆上限以加速截屏大缓冲区回收、压低使用期峰值内存。
+pub const WIN_WEBVIEW_LOW_MEM_ARGS: &str = concat!(
+    "--disable-background-networking ",
+    "--disable-component-update ",
+    "--disable-default-apps ",
+    "--disable-sync ",
+    "--disable-gpu-shader-disk-cache ",
+    "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints ",
+    "--js-flags=--max-old-space-size=64"
+);
+
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    windows::trim_process_working_set();
+}
 
 pub fn init_platform_windows(app: &AppHandle) {
     #[cfg(target_os = "macos")]

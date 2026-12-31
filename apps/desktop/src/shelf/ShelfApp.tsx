@@ -5,9 +5,9 @@ import {
   collapseShelfNow,
   copyShelfItem,
   deleteShelfItem,
-  getShelfOpenState,
   getSyncStatus,
   listShelfItems,
+  notifyShelfReady,
   onShelfItemsUpdated,
   onShelfPeek,
   onShelfVisibilityChanged,
@@ -76,29 +76,6 @@ export const ShelfApp: React.FC = () => {
   useEffect(() => {
     let disposed = false;
     let visibilityEventReceived = false;
-    void listShelfItems().then((list) => {
-      if (!disposed) {
-        setItems(list);
-        if (!isTauriRuntime() && list.length > 0) {
-          setMagnify({ item: list[0], anchorY: 220 });
-        }
-      }
-    });
-    void getSyncStatus().then((st) => {
-      if (!disposed) setSyncStatus(st);
-    });
-    if (isTauriRuntime()) {
-      void getShelfOpenState().then((shouldOpen) => {
-        if (!disposed && !visibilityEventReceived && shouldOpen) {
-          // 双 rAF 确保从 data-open="false" 过渡到 "true"，冷重建窗口依然完整呈现 220ms 右侧丝滑弹性滑出动效
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              if (!disposed && !visibilityEventReceived) setOpen(true);
-            });
-          });
-        }
-      });
-    }
 
     const unlisteners: Promise<() => void>[] = [
       onShelfItemsUpdated((list) => {
@@ -107,8 +84,13 @@ export const ShelfApp: React.FC = () => {
       onShelfVisibilityChanged((vis) => {
         if (!disposed) {
           visibilityEventReceived = true;
-          setOpen(vis);
-          if (!vis) {
+          if (vis) {
+            // 单帧提交确保初始折叠态已落帧，再丝滑触发 60fps CSS 弹性滑出动效
+            requestAnimationFrame(() => {
+              if (!disposed) setOpen(true);
+            });
+          } else {
+            setOpen(false);
             cancelScheduledClearMagnify();
             setMagnify(null);
             void setShelfMagnifyActive(false);
@@ -125,6 +107,26 @@ export const ShelfApp: React.FC = () => {
         if (!disposed) setSyncStatus(st);
       }),
     ];
+
+    void Promise.all([listShelfItems(), getSyncStatus()]).then(([list, st]) => {
+      if (disposed) return;
+      setItems(list);
+      setSyncStatus(st);
+      if (!isTauriRuntime() && list.length > 0) {
+        setMagnify({ item: list[0], anchorY: 220 });
+      }
+      // 通知后端相架首帧与数据已就绪；若处于待展开态则直接亮窗并单帧滑出，消除额外往返与白屏闪烁
+      void Promise.all(unlisteners).then(() => {
+        if (disposed) return;
+        void notifyShelfReady().then((shouldOpen) => {
+          if (!disposed && !visibilityEventReceived && shouldOpen) {
+            requestAnimationFrame(() => {
+              if (!disposed && !visibilityEventReceived) setOpen(true);
+            });
+          }
+        });
+      });
+    });
 
     return () => {
       disposed = true;

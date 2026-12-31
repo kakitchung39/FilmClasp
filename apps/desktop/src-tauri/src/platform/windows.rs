@@ -5,7 +5,9 @@ use tauri::{AppHandle, Manager, PhysicalSize, WebviewWindow};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
@@ -13,12 +15,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, PostThreadMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND,
-    GWL_EXSTYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    CallNextHookEx, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, PostThreadMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_SHOWNOACTIVATE,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use super::{HotkeyAction, HotkeyController, ParsedShortcut};
@@ -75,6 +77,14 @@ pub fn shrink_and_hide_overlay(window: &WebviewWindow) {
     let _ = window.hide();
     // 隐藏瞬间缩回 1×1，立刻释放 Chromium gpu-process 持有的全屏透明 DirectComposition 合成缓冲
     let _ = window.set_size(PhysicalSize::new(1, 1));
+}
+
+/// 通知 Windows 内核修剪主进程中已释放但滞留工作集的冷物理页（COM/图像编解码/初始化页），
+/// 将冷态后台待机内存压回 ~0.4–1 MiB，不影响热键与 WSS 长连接实时响应。
+pub fn trim_process_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub fn destroy_window_on_main(app: &AppHandle, label: &str) {
@@ -356,12 +366,24 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
-/// 显式判断前台窗口是否全屏覆盖目标停靠屏四边（修复 H05，避免副屏全屏误伤主屏相架）
+/// 显式判断前台窗口是否全屏覆盖目标停靠屏四边（修复 H05，避免副屏全屏误伤主屏相架，
+/// 并显式排除 Windows 桌面与任务栏窗口类，避免点击桌面空白处后误判全屏导致右侧相架滑不出）
 pub fn is_target_monitor_fullscreen(mx: i32, my: i32, mw: i32, mh: i32) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
             return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        if cls_len > 0 {
+            let class_name = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
